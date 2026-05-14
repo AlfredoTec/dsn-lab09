@@ -34,49 +34,26 @@ export default function App() {
     fetchImages();
   }, [fetchImages]);
 
-  // Subir imagen
+  // Subir imagen (vía backend con validación de magic bytes y antivirus)
   const handleUpload = async (file) => {
     try {
-      flash('Paso 1: Solicitando URL de subida...', 'info', 0);
-      console.log('STEP 1: Requesting presigned URL...');
+      flash('Subiendo imagen al servidor...', 'info', 0);
+      console.log('Uploading file via backend:', file.name, file.size);
 
-      // 1. Solicitar presigned URL
-      const urlRes = await fetch(`${API}/api/upload-url`, {
+      const formData = new FormData();
+      formData.append('image', file);
+
+      const res = await fetch(`${API}/api/upload`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: file.name,
-          contentType: file.type,
-          sizeBytes: file.size,
-        }),
+        body: formData,
       });
 
-      console.log('STEP 1 response status:', urlRes.status);
+      console.log('Upload response status:', res.status);
 
-      if (!urlRes.ok) {
-        const err = await urlRes.json();
-        throw new Error(err.error || 'Error al solicitar URL');
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || 'Error al subir imagen');
       }
-
-      const { uploadUrl } = await urlRes.json();
-      console.log('STEP 1 OK. Upload URL:', uploadUrl.substring(0, 80) + '...');
-
-      // 2. Subir directo a S3
-      flash('Paso 2: Subiendo imagen a S3...', 'info', 0);
-      console.log('STEP 2: Uploading to S3...');
-
-      const putRes = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': file.type,
-          'x-amz-server-side-encryption': 'AES256',
-        },
-        body: file,
-      });
-
-      console.log('STEP 2 response status:', putRes.status);
-
-      if (!putRes.ok) throw new Error(`Error al subir a S3 (HTTP ${putRes.status})`);
 
       flash('Subida completa', 'success');
       await fetchImages();

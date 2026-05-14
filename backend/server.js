@@ -7,6 +7,10 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import crypto from 'node:crypto';
+import rateLimit from 'express-rate-limit';
+import multer from 'multer';
+import { fileTypeFromBuffer } from 'file-type';
+import NodeClam from 'clamscan';
 import {
   S3Client,
   PutObjectCommand,
@@ -44,52 +48,127 @@ const app = express();
 app.use(cors({ origin: true }));
 app.use(express.json());
 
+// ── Rate Limiting ────────────────────────────
+// Limitar subidas: máx 10 peticiones por IP cada 15 minutos
+const uploadLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Demasiadas solicitudes de subida. Intente de nuevo en 15 minutos.' },
+});
+
+// Rate limit global: máx 100 peticiones por IP por minuto
+const globalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Demasiadas solicitudes. Intente de nuevo en un momento.' },
+});
+app.use(globalLimiter);
+
+// ── Multer (almacenamiento en memoria) ───────
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB
+});
+
 // ── Constantes de validación ─────────────────
 const ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const MAX_SIZE = 5 * 1024 * 1024; // 5 MB
-const UPLOAD_EXPIRY = 300;  // 5 minutos
 const VIEW_EXPIRY = 900;    // 15 minutos
 const PREFIX = 'originales/';
 
 // ── Helpers ──────────────────────────────────
 const randomString = (len = 6) => crypto.randomBytes(len).toString('hex').slice(0, len);
-const sanitize = (name) => name.replace(/[^a-zA-Z0-9._-]/g, '_');
+const sanitize = (name) => name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
 
-// ──────────────────────────────────────────────
-// POST /api/upload-url
-// Genera una presigned URL para subir una imagen
-// ──────────────────────────────────────────────
-app.post('/api/upload-url', async (req, res) => {
+// ── ClamAV (opcional) ────────────────────────
+let clamScanner = null;
+(async () => {
   try {
-    const { filename, contentType, sizeBytes } = req.body;
+    clamScanner = await new NodeClam().init({
+      removeInfected: false,
+      debugMode: false,
+      clamdscan: {
+        host: '127.0.0.1',
+        port: 3310,
+        timeout: 10000,
+        localFallback: true,
+      },
+      preference: 'clamdscan',
+    });
+    console.log('✅ ClamAV conectado – escaneo antivirus activo');
+  } catch {
+    console.warn('⚠️  ClamAV no disponible – el escaneo antivirus estará deshabilitado');
+    clamScanner = null;
+  }
+})();
 
-    // Validaciones
-    if (!filename || !contentType || sizeBytes == null) {
-      return res.status(400).json({ error: 'Faltan campos: filename, contentType, sizeBytes' });
-    }
-    if (!ALLOWED_TYPES.includes(contentType)) {
-      return res.status(400).json({ error: `Tipo no permitido. Solo: ${ALLOWED_TYPES.join(', ')}` });
-    }
-    if (sizeBytes > MAX_SIZE) {
-      return res.status(400).json({ error: `El archivo excede el máximo de 5 MB (${(sizeBytes / 1024 / 1024).toFixed(2)} MB)` });
+// ──────────────────────────────────────────────
+// POST /api/upload
+// Recibe la imagen vía multipart, valida magic bytes,
+// escanea con antivirus (si disponible) y sube a S3
+// ──────────────────────────────────────────────
+app.post('/api/upload', uploadLimiter, upload.single('image'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No se recibió ningún archivo' });
     }
 
-    const safeName = sanitize(filename);
+    const { buffer, originalname, size } = req.file;
+
+    // 1. Validar tamaño (doble check, multer ya limita)
+    if (size > MAX_SIZE) {
+      return res.status(400).json({ error: `El archivo excede el máximo de 5 MB` });
+    }
+
+    // 2. Validar magic bytes (contenido real del archivo)
+    const detectedType = await fileTypeFromBuffer(buffer);
+    if (!detectedType || !ALLOWED_TYPES.includes(detectedType.mime)) {
+      return res.status(400).json({
+        error: `Tipo de archivo no permitido. El contenido real es: ${detectedType?.mime || 'desconocido'}. Solo se aceptan: ${ALLOWED_TYPES.join(', ')}`,
+      });
+    }
+
+    // 3. Escaneo antivirus con ClamAV (si está disponible)
+    if (clamScanner) {
+      try {
+        const { Readable } = await import('node:stream');
+        const stream = Readable.from(buffer);
+        const { isInfected, viruses } = await clamScanner.scanStream(stream);
+        if (isInfected) {
+          console.error(`🦠 Archivo infectado detectado: ${originalname} – virus: ${viruses.join(', ')}`);
+          return res.status(400).json({ error: 'El archivo fue rechazado por el escaneo antivirus' });
+        }
+        console.log(`🛡️  Archivo limpio: ${originalname}`);
+      } catch (scanErr) {
+        console.warn('⚠️  Error durante escaneo ClamAV (se permite la subida):', scanErr.message);
+      }
+    }
+
+    // 4. Subir a S3
+    const safeName = sanitize(originalname);
     const key = `${PREFIX}${Date.now()}-${randomString(6)}-${safeName}`;
 
     const command = new PutObjectCommand({
       Bucket: S3_BUCKET,
       Key: key,
-      ContentType: contentType,
+      Body: buffer,
+      ContentType: detectedType.mime,
       ServerSideEncryption: 'AES256',
     });
 
-    const uploadUrl = await getSignedUrl(s3, command, { expiresIn: UPLOAD_EXPIRY });
+    await s3.send(command);
 
-    res.json({ uploadUrl, key });
+    res.json({ key, size, contentType: detectedType.mime });
   } catch (err) {
-    console.error('Error en /api/upload-url:', err);
-    res.status(500).json({ error: 'Error interno al generar la URL de subida' });
+    console.error('Error en /api/upload:', err);
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(400).json({ error: 'El archivo excede el máximo de 5 MB' });
+    }
+    res.status(500).json({ error: 'Error interno al subir la imagen' });
   }
 });
 
